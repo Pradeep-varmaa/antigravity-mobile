@@ -3,10 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
+    "dev": "next dev -H 0.0.0.0",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "server:build": "tsc -p apps/server/tsconfig.json",
+    "server": "node apps/server/dist/apps/server/src/index.js",
+    "server:dev": "tsc -p apps/server/tsconfig.json && node apps/server/dist/apps/server/src/index.js",
+    "dev:all": "npm run server:build && node scripts/dev-all.mjs",
+    "test:pipeline": "npm run server:build && node scratch/test-session-runner.js && node scratch/test-session-revival.js"
   },
   "dependencies": {
     "next": "16.4.6",
