@@ -93,7 +93,7 @@ export function Composer({
         </button>
 
         {/* Text input */}
-        <div className="relative flex-1 bg-neutral-900 border border-neutral-800 focus-within:border-emerald-500/80 rounded-2xl overflow-hidden transition-colors">
+        <div className="relative flex-1 flex items-center bg-neutral-900 rounded-3xl overflow-hidden">
           <textarea
             ref={textareaRef}
             value={text}
@@ -102,7 +102,7 @@ export function Composer({
             placeholder={placeholder}
             rows={1}
             disabled={disabled}
-            className="w-full resize-none bg-transparent px-3.5 py-2.5 text-base sm:text-sm text-neutral-100 placeholder-neutral-500 focus:outline-none max-h-28 overflow-y-auto"
+            className="block w-full resize-none bg-transparent border-none outline-none focus:outline-none px-4 py-2.5 text-base sm:text-sm text-neutral-100 placeholder-neutral-500 max-h-28 overflow-y-auto rounded-3xl"
           />
         </div>
 
