@@ -1069,6 +1069,13 @@ html, body {
 .tracking-tight { letter-spacing: -0.025em; }
 .tracking-wider { letter-spacing: 0.05em; }
 .text-center { text-align: center; }
+.text-left { text-align: left; }
+.break-all { word-break: break-all; }
+.max-h-\[60vh\] { max-height: 60vh; }
+.hover\:bg-neutral-900:hover { background-color: rgba(127, 127, 127, 0.12); }
+/* Diff line tints: translucent, so they suit every theme */
+.diff-add { background-color: rgba(16, 185, 129, 0.16); }
+.diff-del { background-color: rgba(244, 63, 94, 0.16); }
 .italic { font-style: italic; }
 .leading-relaxed { line-height: 1.625; }
 

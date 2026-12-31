@@ -29,7 +29,7 @@ export function LoginModal({ serverUrl, onLoginSuccess }: LoginModalProps) {
       // Form http URL from ws serverUrl
       let httpBase = serverUrl.replace(/^ws(s)?:/, 'http$1:');
       if (!httpBase.startsWith('http')) {
-        httpBase = `http://${window.location.hostname}:4040`;
+        httpBase = `http://${window.location.hostname}:3003`;
       }
 
       const res = await fetch(`${httpBase}/api/auth/login`, {

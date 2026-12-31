@@ -14,6 +14,7 @@ const localOrigins: string[] = [
   "*.ngrok-free.app",
   "*.ngrok.io",
   "*.trycloudflare.com",
+  "**.ts.net",
 ];
 
 try {

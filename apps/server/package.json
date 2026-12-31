@@ -1,0 +1,13 @@
+{
+  "name": "@agy-mobile/server",
+  "version": "0.1.0",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "node --loader ts-node/esm src/index.ts",
+    "build": "tsc",
+    "start": "node dist/index.js"
+  },
+  "dependencies": {
+    "@agy-mobile/protocol": "*"
+  }
+}

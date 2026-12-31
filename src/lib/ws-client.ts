@@ -8,6 +8,7 @@ export class AgyWebSocketClient {
   public url: string;
   private listeners: Set<EventCallback> = new Set();
   private statusListeners: Set<StatusCallback> = new Set();
+  private authExpiredListeners: Set<() => void> = new Set();
   private reconnectTimer: NodeJS.Timeout | null = null;
   private isExplicitlyClosed: boolean = false;
   private lastSeqMap: Map<string, number> = new Map();
@@ -24,10 +25,10 @@ export class AgyWebSocketClient {
       } else {
         const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
         const host = window.location.hostname || 'localhost';
-        this.url = `${protocol}//${host}:4040`;
+        this.url = `${protocol}//${host}:3003`;
       }
     } else {
-      this.url = 'ws://localhost:4040';
+      this.url = 'ws://localhost:3003';
     }
   }
 
@@ -44,31 +45,34 @@ export class AgyWebSocketClient {
     this.isExplicitlyClosed = false;
 
     const token = authToken || (typeof window !== 'undefined' ? localStorage.getItem('agy_auth_token') || '' : '');
-    let finalUrl = this.url;
+    this.dropSocket(); // never keep two sockets, or every event arrives twice
+    if (!token) return; // not signed in yet
 
-    if (token) {
-      try {
-        const parsed = new URL(this.url);
-        parsed.searchParams.set('token', token);
-        finalUrl = parsed.toString();
-      } catch {
-        finalUrl = `${this.url}?token=${encodeURIComponent(token)}`;
-      }
+    let finalUrl: string;
+    try {
+      const parsed = new URL(this.url);
+      parsed.searchParams.set('token', token);
+      finalUrl = parsed.toString();
+    } catch {
+      finalUrl = `${this.url}?token=${encodeURIComponent(token)}`;
     }
 
     try {
-      this.ws = new WebSocket(finalUrl);
+      const ws = new WebSocket(finalUrl);
+      this.ws = ws;
 
-      this.ws.onopen = () => {
+      ws.onopen = () => {
         this.isConnected = true;
         this.errorLogged = false;
         this.emitStatus(true);
       };
 
-      this.ws.onmessage = (msgEvent) => {
+      ws.onmessage = (msgEvent) => {
         try {
           const event = JSON.parse(msgEvent.data) as ServerEvent;
           if ('sessionId' in event && 'seq' in event && event.sessionId) {
+            // Replays can overlap with events already shown
+            if (event.seq <= (this.lastSeqMap.get(event.sessionId) || 0)) return;
             this.lastSeqMap.set(event.sessionId, event.seq);
           }
           this.emit(event);
@@ -77,13 +81,14 @@ export class AgyWebSocketClient {
         }
       };
 
-      this.ws.onclose = (ev) => {
+      ws.onclose = (ev) => {
         this.isConnected = false;
         this.emitStatus(false);
 
         // If 4401 or auth rejection, clear invalid token so user is asked to re-login
         if (ev.code === 4401 || ev.reason?.includes('Unauthorized')) {
           this.clearAuth();
+          for (const listener of this.authExpiredListeners) listener();
           return;
         }
 
@@ -92,17 +97,33 @@ export class AgyWebSocketClient {
         }
       };
 
-      this.ws.onerror = () => {
+      ws.onerror = () => {
         if (!this.errorLogged) {
           console.warn(`[agy-mobile] Cannot reach server at ${this.url}. Retrying...`);
           this.errorLogged = true;
         }
-        this.ws?.close();
+        ws.close();
       };
     } catch {
       this.isConnected = false;
       this.emitStatus(false);
       this.scheduleReconnect();
+    }
+  }
+
+  /** Closes the current socket and any pending retry, without triggering a reconnect. */
+  private dropSocket(): void {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      ws.close();
+    }
+    if (this.isConnected) {
+      this.isConnected = false;
+      this.emitStatus(false);
     }
   }
 
@@ -112,14 +133,11 @@ export class AgyWebSocketClient {
       localStorage.removeItem('agy_auth_email');
     }
     this.isExplicitlyClosed = true;
-    this.ws?.close();
+    this.lastSeqMap.clear(); // the next sign-in replays history from the start
+    this.dropSocket();
   }
 
   public reconnect(): void {
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    try {
-      this.ws?.close();
-    } catch {}
     this.connect();
   }
 
@@ -148,6 +166,14 @@ export class AgyWebSocketClient {
     cb(this.isConnected, this.url);
     return () => {
       this.statusListeners.delete(cb);
+    };
+  }
+
+  /** Called when the server no longer accepts the saved token. */
+  public onAuthExpired(cb: () => void): () => void {
+    this.authExpiredListeners.add(cb);
+    return () => {
+      this.authExpiredListeners.delete(cb);
     };
   }
 
@@ -198,7 +224,6 @@ export class AgyWebSocketClient {
 
   public close(): void {
     this.isExplicitlyClosed = true;
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.ws?.close();
+    this.dropSocket();
   }
 }

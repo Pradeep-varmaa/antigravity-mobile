@@ -3,6 +3,13 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { AgyWebSocketClient } from '@/lib/ws-client';
 import {
+  isPushEnabled,
+  pushUnavailableReason,
+  sendTestPush,
+  subscribeToPush,
+  unsubscribeFromPush,
+} from '@/lib/push';
+import {
   ProjectSummary,
   SessionInfo,
   SessionStatus,
@@ -16,13 +23,27 @@ import { KeyBar } from '@/components/KeyBar';
 import { Composer } from '@/components/Composer';
 import { ActionBanner } from '@/components/ActionBanner';
 import { ProjectPicker } from '@/components/ProjectPicker';
+import { ChangesPanel } from '@/components/ChangesPanel';
 import { PreviewPanel } from '@/components/PreviewPanel';
 import { LoginModal } from '@/components/LoginModal';
 import { HistoryModal } from '@/components/HistoryModal';
 import { InstallPwaBanner } from '@/components/InstallPwaBanner';
 
-type ViewMode = 'terminal' | 'chat' | 'preview' | 'projects';
-type Theme = 'smoke-white' | 'dark' | 'sky-blue-light';
+type ViewMode = 'terminal' | 'chat' | 'changes' | 'preview' | 'projects';
+type Theme = 'midnight' | 'dark' | 'sky-blue-light' | 'smoke-white';
+
+const THEME_META: Record<Theme, { label: string; icon: string; color: string }> = {
+  midnight: { label: 'Midnight Cyan', icon: '🌌', color: '#0b1120' },
+  dark: { label: 'Dark', icon: '🌙', color: '#09090b' },
+  'sky-blue-light': { label: 'Sky Blue Light', icon: '💎', color: '#f0f9ff' },
+  'smoke-white': { label: 'Smoke White', icon: '🎨', color: '#f5f5f5' },
+};
+
+const THEME_ORDER: Theme[] = ['midnight', 'dark', 'sky-blue-light', 'smoke-white'];
+
+function isValidTheme(value: string | null): value is Theme {
+  return value === 'midnight' || value === 'dark' || value === 'sky-blue-light' || value === 'smoke-white';
+}
 
 export default function Home() {
   const [client, setClient] = useState<AgyWebSocketClient | null>(null);
@@ -35,7 +56,7 @@ export default function Home() {
   const [inputUrl, setInputUrl] = useState('');
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushToast, setPushToast] = useState('');
-  const [theme, setTheme] = useState<Theme>('smoke-white');
+  const [theme, setTheme] = useState<Theme>('midnight');
 
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
@@ -48,9 +69,42 @@ export default function Home() {
   const [terminalOutputs, setTerminalOutputs] = useState<Record<string, string>>({});
   const [chatMessages, setChatMessages] = useState<Record<string, ChatMessage[]>>({});
   const [sessionStatuses, setSessionStatuses] = useState<Record<string, SessionStatus>>({});
-  const [waitingPrompts, setWaitingPrompts] = useState<Record<string, string>>({});
+  const [waitingPrompts, setWaitingPrompts] = useState<Record<string, { text: string; approvalId?: string }>>({});
 
   const clientRef = useRef<AgyWebSocketClient | null>(null);
+  const killedIdsRef = useRef<Set<string>>(new Set());
+  // Mirrors activeSessionId for socket handlers, which would otherwise see a stale value
+  const activeSessionIdRef = useRef('');
+
+  const selectSession = (id: string) => {
+    activeSessionIdRef.current = id;
+    setActiveSessionId(id);
+    if (id) clientRef.current?.attachSession(id);
+  };
+
+  const resetSignedInState = () => {
+    setIsAuthenticated(false);
+    setUserEmail('');
+    selectSession('');
+    setSessions([]);
+    setTerminalOutputs({});
+    setChatMessages({});
+    setSessionStatuses({});
+    setWaitingPrompts({});
+  };
+
+  const applyTheme = (next: Theme) => {
+    setTheme(next);
+    if (typeof window !== 'undefined') {
+      localStorage.setItem('agy_theme', next);
+      localStorage.setItem('agy_theme_v', '2');
+      document.documentElement.setAttribute('data-theme', next);
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) {
+        meta.setAttribute('content', THEME_META[next].color);
+      }
+    }
+  };
 
   useEffect(() => {
     // Check for token in URL query (e.g. from quick login QR / link)
@@ -59,6 +113,11 @@ export default function Home() {
       const urlToken = params.get('token');
       if (urlToken) {
         localStorage.setItem('agy_auth_token', urlToken);
+      }
+      // A tapped notification opens /?session=<id>; it is attached once connected
+      const urlSession = params.get('session');
+      if (urlSession) selectSession(urlSession);
+      if (urlToken || urlSession) {
         window.history.replaceState({}, '', window.location.pathname);
       }
 
@@ -69,15 +128,13 @@ export default function Home() {
         setUserEmail(storedEmail);
       }
 
-      // Restore saved theme (defaulting to smoke-white)
-      const savedTheme = (localStorage.getItem('agy_theme') as Theme) || 'smoke-white';
+      // Restore saved theme (defaulting to midnight; migrate v1 auto-default once)
+      const themeVersion = localStorage.getItem('agy_theme_v');
+      const savedTheme = localStorage.getItem('agy_theme');
       const validTheme: Theme =
-        savedTheme === 'sky-blue-light' || savedTheme === 'dark' || savedTheme === 'smoke-white'
-          ? savedTheme
-          : 'smoke-white';
-      setTheme(validTheme);
-      localStorage.setItem('agy_theme', validTheme);
-      document.documentElement.setAttribute('data-theme', validTheme);
+        themeVersion === '2' && isValidTheme(savedTheme) ? savedTheme : 'midnight';
+      localStorage.setItem('agy_theme_v', '2');
+      applyTheme(validTheme);
     }
 
     const wsClient = new AgyWebSocketClient();
@@ -89,20 +146,39 @@ export default function Home() {
     const unsubStatus = wsClient.onStatusChange((connected, url) => {
       setIsConnected(connected);
       setServerUrl(url);
+      // A new connection starts unattached: resume the session on screen
+      if (connected && activeSessionIdRef.current) {
+        wsClient.attachSession(activeSessionIdRef.current);
+      }
+      // Renew this device's push subscription in case the server's key changed
+      if (connected && isPushEnabled() && !pushUnavailableReason()) {
+        subscribeToPush(url.replace(/^ws/, 'http'), localStorage.getItem('agy_auth_token') || '')
+          .then(() => setPushEnabled(true))
+          .catch((err) => console.warn('Could not renew push alerts:', err));
+      }
     });
+
+    // Sent by the service worker when a notification is tapped while the app is open
+    const onWorkerMessage = (e: MessageEvent) => {
+      if (e.data?.type === 'open-session' && e.data.sessionId) {
+        selectSession(e.data.sessionId);
+        setViewMode('terminal');
+      }
+    };
+    navigator.serviceWorker?.addEventListener('message', onWorkerMessage);
+
+    const unsubAuth = wsClient.onAuthExpired(resetSignedInState);
 
     const unsubscribe = wsClient.subscribe((event: ServerEvent) => {
       handleServerEvent(event);
     });
 
-    if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
-      Notification.requestPermission().catch(() => {});
-    }
-
     wsClient.connect();
 
     return () => {
       unsubStatus();
+      unsubAuth();
+      navigator.serviceWorker?.removeEventListener('message', onWorkerMessage);
       unsubscribe();
       wsClient.close();
     };
@@ -117,19 +193,19 @@ export default function Home() {
       }
 
       case 'session_list': {
-        setSessions(event.sessions);
-        if (event.sessions.length > 0 && !activeSessionId) {
-          const first = event.sessions[0];
-          setActiveSessionId(first.id);
-          clientRef.current?.attachSession(first.id);
+        const filtered = event.sessions.filter((s) => !killedIdsRef.current.has(s.id));
+        setSessions(filtered);
+        // Keep the current session; choose one only if there is none or it was removed
+        if (!filtered.some((s) => s.id === activeSessionIdRef.current)) {
+          const latest = [...filtered].sort((a, b) => b.lastActiveAt - a.lastActiveAt)[0];
+          selectSession(latest?.id ?? '');
         }
         break;
       }
 
       case 'session_created': {
         setSessions((prev) => [event.session, ...prev.filter((s) => s.id !== event.session.id)]);
-        setActiveSessionId(event.session.id);
-        clientRef.current?.attachSession(event.session.id);
+        selectSession(event.session.id);
         setViewMode('terminal');
         break;
       }
@@ -151,10 +227,14 @@ export default function Home() {
         if (event.state === 'waiting' && event.prompt) {
           setWaitingPrompts((prev) => ({
             ...prev,
-            [event.sessionId]: event.prompt || 'Confirmation required',
+            [event.sessionId]: {
+              text: event.prompt || 'Confirmation required',
+              approvalId: event.approvalId,
+            },
           }));
 
-          if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted') {
+          // Only when the tab is in the background and push alerts are not already covering it
+          if (document.hidden && !isPushEnabled() && 'Notification' in window && Notification.permission === 'granted') {
             try {
               new Notification('⚠️ agy Action Required', {
                 body: event.prompt || 'The agent needs your approval to proceed.',
@@ -173,19 +253,18 @@ export default function Home() {
       }
 
       case 'message': {
-        const content = event.message.content.toLowerCase();
-        if (content.includes('sky blue light') || content.includes('sky-blue-light') || content.includes('skyblue')) {
-          setTheme('sky-blue-light');
-          if (typeof window !== 'undefined') {
-            localStorage.setItem('agy_theme', 'sky-blue-light');
-            document.documentElement.setAttribute('data-theme', 'sky-blue-light');
-          }
+        // Theme phrases apply to new replies only, not to replayed history
+        const isNewReply =
+          event.message.role === 'assistant' && Date.now() - event.message.timestamp < 10_000;
+        const content = isNewReply ? event.message.content.toLowerCase() : '';
+        if (content.includes('midnight')) {
+          applyTheme('midnight');
+        } else if (content.includes('sky blue light') || content.includes('sky-blue-light') || content.includes('skyblue')) {
+          applyTheme('sky-blue-light');
         } else if (content.includes('smoke white') || content.includes('smoke-white')) {
-          setTheme('smoke-white');
-          if (typeof window !== 'undefined') {
-            localStorage.setItem('agy_theme', 'smoke-white');
-            document.documentElement.setAttribute('data-theme', 'smoke-white');
-          }
+          applyTheme('smoke-white');
+        } else if (content.includes('dark theme') || content.includes('dark mode')) {
+          applyTheme('dark');
         }
         setChatMessages((prev) => ({
           ...prev,
@@ -203,81 +282,48 @@ export default function Home() {
     }
   };
 
-  // Push notification handler
+  const getHttpBase = () =>
+    serverUrl ? serverUrl.replace(/^ws/, 'http') : `http://${window.location.hostname}:3003`;
+
+  const showToast = (text: string) => {
+    setPushToast(text);
+    setTimeout(() => setPushToast(''), 5000);
+  };
+
+  // Turns push alerts on or off for this device
   const handlePushToggle = async () => {
-    if (typeof window === 'undefined') return;
+    const reason = pushUnavailableReason();
+    if (reason) return showToast(reason);
 
-    if (!('Notification' in window) || !('serviceWorker' in navigator)) {
-      setPushToast('Push notifications not supported on this browser');
-      setTimeout(() => setPushToast(''), 3000);
-      return;
-    }
-
+    const token = localStorage.getItem('agy_auth_token') || '';
     try {
-      const permission = await Notification.requestPermission();
-      if (permission !== 'granted') {
-        setPushToast('Notification permission was denied');
-        setTimeout(() => setPushToast(''), 3000);
-        return;
+      if (pushEnabled) {
+        setPushEnabled(false);
+        await unsubscribeFromPush(getHttpBase(), token);
+        return showToast('Push alerts are off for this device');
       }
-
-      const token = localStorage.getItem('agy_auth_token') || '';
-      const httpBase = serverUrl
-        ? serverUrl.replace(/^ws/, 'http')
-        : `http://${window.location.hostname}:4040`;
-
-      // Fetch VAPID public key
-      const keyRes = await fetch(`${httpBase}/api/notify/vapid-key?token=${encodeURIComponent(token)}`);
-      if (!keyRes.ok) throw new Error('Failed to retrieve VAPID key');
-      const { publicKey } = await keyRes.json();
-
-      const registration = await navigator.serviceWorker.ready;
-      let subscription = await registration.pushManager.getSubscription();
-      if (!subscription) {
-        subscription = await registration.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: publicKey,
-        });
+      if ((await Notification.requestPermission()) !== 'granted') {
+        return showToast('Notifications are blocked. Allow them in your browser settings.');
       }
-
-      // Send to server
-      await fetch(`${httpBase}/api/notify/subscribe?token=${encodeURIComponent(token)}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(subscription),
-      });
-
+      await subscribeToPush(getHttpBase(), token);
       setPushEnabled(true);
-      setPushToast('🔔 Push alerts activated for [y/N] approvals!');
-      setTimeout(() => setPushToast(''), 3500);
-
-      // Trigger test alert
-      fetch(`${httpBase}/api/notify/test?token=${encodeURIComponent(token)}`, { method: 'POST' }).catch(() => {});
-    } catch (err: any) {
-      console.error('Push subscription failed:', err);
-      setPushToast(`Push error: ${err?.message || 'Check connection'}`);
-      setTimeout(() => setPushToast(''), 3500);
+      showToast('🔔 Push alerts are on. Sending a test...');
+      await sendTestPush(getHttpBase(), token);
+    } catch (err) {
+      console.error('Push toggle failed:', err);
+      showToast(`Push error: ${err instanceof Error ? err.message : 'Check connection'}`);
     }
   };
 
   const toggleTheme = () => {
-    const next: Theme =
-      theme === 'smoke-white'
-        ? 'sky-blue-light'
-        : theme === 'sky-blue-light'
-        ? 'dark'
-        : 'smoke-white';
-    setTheme(next);
-    if (typeof window !== 'undefined') {
-      localStorage.setItem('agy_theme', next);
-      document.documentElement.setAttribute('data-theme', next);
-    }
+    const idx = THEME_ORDER.indexOf(theme);
+    const next = THEME_ORDER[(idx + 1) % THEME_ORDER.length];
+    applyTheme(next);
   };
 
   // Switch session
   const handleSelectSession = (id: string) => {
-    setActiveSessionId(id);
-    clientRef.current?.attachSession(id);
+    selectSession(id);
     if (viewMode === 'projects') {
       setViewMode('terminal');
     }
@@ -285,7 +331,19 @@ export default function Home() {
 
   // Exit & kill session
   const handleKillSession = (id: string) => {
+    killedIdsRef.current.add(id);
     clientRef.current?.send({ type: 'kill_session', sessionId: id });
+    if (typeof window !== 'undefined') {
+      const token = localStorage.getItem('agy_auth_token') || '';
+      const httpBase = serverUrl
+        ? serverUrl.replace(/^ws/, 'http')
+        : `http://${window.location.hostname}:3003`;
+      fetch(`${httpBase}/api/sessions/kill?token=${encodeURIComponent(token)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId: id }),
+      }).catch(() => {});
+    }
     const remaining = sessions.filter((s) => s.id !== id);
     setSessions(remaining);
     setTerminalOutputs((prev) => {
@@ -310,10 +368,9 @@ export default function Home() {
     });
     if (activeSessionId === id) {
       if (remaining.length > 0) {
-        setActiveSessionId(remaining[0].id);
-        clientRef.current?.attachSession(remaining[0].id);
+        selectSession(remaining[0].id);
       } else {
-        setActiveSessionId('');
+        selectSession('');
         setViewMode('projects');
       }
     }
@@ -330,38 +387,17 @@ export default function Home() {
 
     // Direct dynamic theme switching if prompt requests theme changes
     const lower = prompt.toLowerCase();
-    if (lower.includes('skyblue') || lower.includes('sky blue') || (lower.includes('sky') && lower.includes('blue'))) {
-      setTheme('sky-blue-light');
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('agy_theme', 'sky-blue-light');
-        document.documentElement.setAttribute('data-theme', 'sky-blue-light');
-      }
+    if (lower.includes('midnight')) {
+      applyTheme('midnight');
+    } else if (lower.includes('skyblue') || lower.includes('sky blue') || (lower.includes('sky') && lower.includes('blue'))) {
+      applyTheme('sky-blue-light');
     } else if (lower.includes('smoke white') || lower.includes('smokewhite')) {
-      setTheme('smoke-white');
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('agy_theme', 'smoke-white');
-        document.documentElement.setAttribute('data-theme', 'smoke-white');
-      }
+      applyTheme('smoke-white');
     } else if (lower.includes('dark theme') || lower.includes('dark mode')) {
-      setTheme('dark');
-      if (typeof window !== 'undefined') {
-        localStorage.setItem('agy_theme', 'dark');
-        document.documentElement.setAttribute('data-theme', 'dark');
-      }
+      applyTheme('dark');
     }
 
-    // Echo to chat message history
-    const userMsg: ChatMessage = {
-      id: String(Date.now()),
-      role: 'user',
-      content: prompt,
-      timestamp: Date.now(),
-    };
-    setChatMessages((prev) => ({
-      ...prev,
-      [activeSessionId]: [...(prev[activeSessionId] || []), userMsg],
-    }));
-
+    // The server sends the prompt back as a chat message, so it is not added here
     clientRef.current?.send({
       type: 'prompt',
       sessionId: activeSessionId,
@@ -384,6 +420,7 @@ export default function Home() {
       type: 'approve',
       sessionId: activeSessionId,
       choice,
+      approvalId: waitingPrompts[activeSessionId]?.approvalId,
     });
   };
 
@@ -393,17 +430,14 @@ export default function Home() {
     clientRef.current?.connect(token);
   };
 
-  // Complete sign out: closes session and clears credentials
+  // Signs out on this device only. Sessions keep running; closing a tab deletes one.
   const handleSignOut = () => {
-    if (activeSessionId) {
-      clientRef.current?.send({ type: 'kill_session', sessionId: activeSessionId });
+    if (isPushEnabled()) {
+      // A signed-out device must not keep receiving the agent's commands
+      setPushEnabled(false);
+      unsubscribeFromPush(getHttpBase(), localStorage.getItem('agy_auth_token') || '').catch(() => {});
     }
-    setIsAuthenticated(false);
-    setUserEmail('');
-    setActiveSessionId('');
-    setSessions([]);
-    setTerminalOutputs({});
-    setChatMessages({});
+    resetSignedInState();
     clientRef.current?.clearAuth();
   };
 
@@ -415,7 +449,7 @@ export default function Home() {
   };
 
   const currentStatus = activeSessionId ? sessionStatuses[activeSessionId] || 'idle' : 'idle';
-  const currentPrompt = activeSessionId ? waitingPrompts[activeSessionId] : undefined;
+  const currentPrompt = activeSessionId ? waitingPrompts[activeSessionId]?.text : undefined;
   const currentOutput = activeSessionId ? terminalOutputs[activeSessionId] || '' : '';
   const currentMessages = activeSessionId ? chatMessages[activeSessionId] || [] : [];
   const activeSession = sessions.find((s) => s.id === activeSessionId);
@@ -479,7 +513,7 @@ export default function Home() {
             <button
               type="button"
               onClick={() => setViewMode('terminal')}
-              className={`px-2 sm:px-2.5 py-1 rounded-lg transition-all ${
+              className={`px-1.5 sm:px-2.5 py-1 rounded-lg transition-all ${
                 viewMode === 'terminal'
                   ? 'bg-neutral-800 text-neutral-100 font-semibold shadow-sm'
                   : 'text-neutral-400 hover:text-neutral-200'
@@ -491,7 +525,7 @@ export default function Home() {
             <button
               type="button"
               onClick={() => setViewMode('chat')}
-              className={`px-2 sm:px-2.5 py-1 rounded-lg transition-all ${
+              className={`px-1.5 sm:px-2.5 py-1 rounded-lg transition-all ${
                 viewMode === 'chat'
                   ? 'bg-neutral-800 text-neutral-100 font-semibold shadow-sm'
                   : 'text-neutral-400 hover:text-neutral-200'
@@ -501,8 +535,21 @@ export default function Home() {
             </button>
             <button
               type="button"
+              onClick={() => setViewMode('changes')}
+              className={`px-1.5 sm:px-2.5 py-1 rounded-lg transition-all ${
+                viewMode === 'changes'
+                  ? 'bg-neutral-800 text-neutral-100 font-semibold shadow-sm'
+                  : 'text-neutral-400 hover:text-neutral-200'
+              }`}
+              title="Review uncommitted changes in this project"
+            >
+              <span className="hidden sm:inline">Changes</span>
+              <span className="sm:hidden inline">Diff</span>
+            </button>
+            <button
+              type="button"
               onClick={() => setViewMode('preview')}
-              className={`px-2 sm:px-2.5 py-1 rounded-lg transition-all ${
+              className={`px-1.5 sm:px-2.5 py-1 rounded-lg transition-all ${
                 viewMode === 'preview'
                   ? 'bg-emerald-950 text-emerald-300 font-semibold border border-emerald-800/80'
                   : 'text-neutral-400 hover:text-neutral-200'
@@ -510,12 +557,12 @@ export default function Home() {
               title="Open Full View Browser"
             >
               <span className="hidden sm:inline">🌐 Browser</span>
-              <span className="sm:hidden inline">🌐 Web</span>
+              <span className="sm:hidden inline">Web</span>
             </button>
             <button
               type="button"
               onClick={() => setViewMode('projects')}
-              className={`px-2 sm:px-2.5 py-1 rounded-lg transition-all ${
+              className={`px-1.5 sm:px-2.5 py-1 rounded-lg transition-all ${
                 viewMode === 'projects'
                   ? 'bg-neutral-800 text-neutral-100 font-semibold shadow-sm'
                   : 'text-neutral-400 hover:text-neutral-200'
@@ -526,14 +573,14 @@ export default function Home() {
             </button>
           </div>
 
-          {/* Theme Toggle Button (Smoke White / Sky Blue Light / Dark) */}
+          {/* Theme Toggle Button (Midnight / Dark / Sky Blue Light / Smoke White) */}
           <button
             type="button"
             onClick={toggleTheme}
             className="p-1 sm:p-1.5 text-xs text-neutral-400 hover:text-neutral-100 bg-neutral-800/80 hover:bg-neutral-700/80 border border-neutral-700/80 rounded-lg transition-colors shrink-0"
-            title={`Theme: ${theme === 'sky-blue-light' ? 'Sky Blue Light' : theme === 'smoke-white' ? 'Smoke White' : 'Dark'} (click to cycle)`}
+            title={`Theme: ${THEME_META[theme].label} (click to cycle)`}
           >
-            {theme === 'sky-blue-light' ? '💎' : theme === 'smoke-white' ? '🎨' : '🌙'}
+            {THEME_META[theme].icon}
           </button>
 
           {/* History Search Button (visible on sm+) */}
@@ -546,16 +593,16 @@ export default function Home() {
             🔍
           </button>
 
-          {/* Web Push Notification Toggle Button (visible on sm+) */}
+          {/* Web Push Notification Toggle Button */}
           <button
             type="button"
             onClick={handlePushToggle}
-            className={`hidden sm:inline-flex p-1.5 text-xs rounded-lg border transition-all shrink-0 ${
+            className={`inline-flex p-1 sm:p-1.5 text-xs rounded-lg border transition-all shrink-0 ${
               pushEnabled
                 ? 'bg-emerald-950 text-emerald-400 border-emerald-800'
                 : 'text-neutral-400 hover:text-neutral-100 bg-neutral-800/80 hover:bg-neutral-700/80 border-neutral-700/80'
             }`}
-            title={pushEnabled ? 'Push notifications active' : 'Enable push notifications for mobile alerts'}
+            title={pushEnabled ? 'Push alerts are on (tap to turn off)' : 'Turn on push alerts for approvals'}
           >
             🔔
           </button>
@@ -565,7 +612,8 @@ export default function Home() {
             type="button"
             onClick={handleSignOut}
             className="flex items-center gap-1 px-2 sm:px-2.5 py-1 text-xs font-semibold text-red-300 hover:text-red-100 bg-red-950/90 hover:bg-red-900 border border-red-800/80 rounded-lg active:scale-95 transition-all shadow-sm shrink-0"
-            title="Exit session and sign out"
+            title="Sign out (sessions keep running)"
+            aria-label="Sign out"
           >
             <svg
               xmlns="http://www.w3.org/2000/svg"
@@ -584,7 +632,7 @@ export default function Home() {
                 clipRule="evenodd"
               />
             </svg>
-            <span className="inline text-[11px] sm:text-xs">Exit</span>
+            <span className="hidden sm:inline text-xs">Exit</span>
           </button>
         </div>
       </header>
@@ -666,6 +714,14 @@ export default function Home() {
               Browse Local PC Projects
             </button>
           </div>
+        ) : viewMode === 'changes' ? (
+          <ChangesPanel
+            key={activeSessionId}
+            sessionId={activeSessionId}
+            serverUrl={getHttpBase()}
+            token={localStorage.getItem('agy_auth_token') || ''}
+            status={currentStatus}
+          />
         ) : isSplitView ? (
           /* Laptop Split Screen: Left = Terminal/Chat, Right = Full Live Browser */
           <div className="flex-1 flex flex-row overflow-hidden">
@@ -719,9 +775,11 @@ export default function Home() {
       {activeSessionId && (viewMode !== 'preview' || isSplitView) && viewMode !== 'projects' && (
         <Composer
           onSendPrompt={handleSendPrompt}
-          disabled={currentStatus === 'stopped'}
+          disabled={!isConnected || currentStatus === 'stopped'}
           placeholder={
-            currentStatus === 'waiting'
+            !isConnected
+              ? 'Offline. Reconnecting...'
+              : currentStatus === 'waiting'
               ? 'Agent waiting for input/approval...'
               : 'Ask agy bot (or type !command for shell)...'
           }
@@ -740,13 +798,13 @@ export default function Home() {
           >
             <h3 className="text-sm font-bold text-neutral-100">Configure Backend Server URL</h3>
             <p className="text-xs text-neutral-400">
-              When accessing from a phone, enter your PC local IP (e.g. <code>ws://192.168.1.47:4040</code>).
+              When accessing from a phone, enter your PC local IP (e.g. <code>ws://192.168.1.47:3003</code>).
             </p>
             <input
               type="text"
               value={inputUrl}
               onChange={(e) => setInputUrl(e.target.value)}
-              placeholder="ws://localhost:4040"
+              placeholder="ws://localhost:3003"
               className="w-full bg-neutral-950 border border-neutral-800 rounded-xl px-3 py-2 text-base sm:text-sm font-mono text-neutral-100 focus:outline-none focus:border-emerald-500"
             />
             <div className="flex justify-end gap-2 pt-1">

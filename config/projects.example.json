@@ -1,0 +1,16 @@
+{
+  "scanRoots": [
+    "C:\\Users\\ppvar\\Desktop",
+    "C:\\Users\\ppvar\\Projects"
+  ],
+  "defaultCommand": "agy",
+  "defaultPort": 3000,
+  "profiles": [
+    {
+      "name": "anti-bot",
+      "path": "C:\\Users\\ppvar\\Desktop\\anti-bot",
+      "devPort": 3000,
+      "startCommand": "npm run dev"
+    }
+  ]
+}

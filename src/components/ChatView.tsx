@@ -8,6 +8,27 @@ interface ChatViewProps {
   status?: string;
 }
 
+export function DiffLines({ diffText }: { diffText: string }) {
+  return (
+    <div className="p-2 overflow-x-auto max-h-[60vh] space-y-0.5 leading-relaxed">
+      {diffText.split('\n').map((line, idx) => {
+        const isAdd = line.startsWith('+') && !line.startsWith('+++');
+        const isDel = line.startsWith('-') && !line.startsWith('---');
+        const isHunk = line.startsWith('@@');
+        let lineClass = 'text-neutral-400';
+        if (isAdd) lineClass = 'diff-add text-emerald-300 font-medium';
+        else if (isDel) lineClass = 'diff-del text-rose-300 font-medium';
+        else if (isHunk) lineClass = 'text-sky-400 bg-neutral-900/60 font-semibold';
+        return (
+          <div key={idx} className={`px-2 py-0.5 rounded ${lineClass} whitespace-pre`}>
+            {line || ' '}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function DiffViewer({ diffText }: { diffText: string }) {
   const [collapsed, setCollapsed] = useState(false);
   const lines = diffText.split('\n');
@@ -35,24 +56,7 @@ function DiffViewer({ diffText }: { diffText: string }) {
           {collapsed ? '▶ Expand' : '▼ Collapse'}
         </span>
       </div>
-      {!collapsed && (
-        <div className="p-2 overflow-x-auto max-h-72 space-y-0.5 leading-relaxed">
-          {lines.map((line, idx) => {
-            const isAdd = line.startsWith('+') && !line.startsWith('+++');
-            const isDel = line.startsWith('-') && !line.startsWith('---');
-            const isHunk = line.startsWith('@@');
-            let lineClass = 'text-neutral-400';
-            if (isAdd) lineClass = 'bg-emerald-950/40 text-emerald-300 font-medium';
-            else if (isDel) lineClass = 'bg-rose-950/40 text-rose-300 font-medium';
-            else if (isHunk) lineClass = 'text-sky-400 bg-neutral-900/60 font-semibold';
-            return (
-              <div key={idx} className={`px-2 py-0.5 rounded ${lineClass} whitespace-pre`}>
-                {line || ' '}
-              </div>
-            );
-          })}
-        </div>
-      )}
+      {!collapsed && <DiffLines diffText={diffText} />}
     </div>
   );
 }

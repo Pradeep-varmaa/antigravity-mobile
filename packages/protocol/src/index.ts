@@ -38,7 +38,7 @@ export type ClientEvent =
   | { type: 'prompt'; text: string; sessionId?: string }
   | { type: 'key'; key: 'ctrl_c' | 'esc' | 'tab' | 'up' | 'down' | 'enter'; sessionId?: string }
   | { type: 'resize'; cols: number; rows: number; sessionId?: string }
-  | { type: 'approve'; choice: 'y' | 'n'; sessionId?: string }
+  | { type: 'approve'; choice: 'y' | 'n'; sessionId?: string; approvalId?: string }
   | { type: 'interrupt'; sessionId?: string }
   | { type: 'list_projects'; refresh?: boolean }
   | { type: 'create_session'; projectId?: string; projectPath?: string; title?: string }
@@ -50,7 +50,7 @@ export type ClientEvent =
 export type SessionStreamEvent =
   | { type: 'output'; sessionId: string; data: string; seq: number }
   | { type: 'message'; sessionId: string; message: ChatMessage; seq: number }
-  | { type: 'status'; sessionId: string; state: SessionStatus; reason?: string; prompt?: string; seq: number }
+  | { type: 'status'; sessionId: string; state: SessionStatus; reason?: string; prompt?: string; approvalId?: string; seq: number }
   | { type: 'preview_ready'; sessionId: string; port: number; url: string; seq: number };
 
 export type DistributiveOmit<T, K extends keyof any> = T extends any ? Omit<T, K> : never;

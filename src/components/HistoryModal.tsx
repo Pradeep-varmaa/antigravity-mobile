@@ -38,7 +38,7 @@ export function HistoryModal({
     setLoading(true);
     setHasSearched(true);
     try {
-      const baseUrl = serverUrl || (typeof window !== 'undefined' ? `http://${window.location.hostname}:4040` : '');
+      const baseUrl = serverUrl || (typeof window !== 'undefined' ? `http://${window.location.hostname}:3003` : '');
       const res = await fetch(
         `${baseUrl}/api/sessions/history?q=${encodeURIComponent(query)}&token=${encodeURIComponent(token)}`
       );
